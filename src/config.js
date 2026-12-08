@@ -27,6 +27,7 @@ export function loadConfig(env = process.env) {
     host: (env.HOST || '127.0.0.1').trim(),
     port: parsePositiveNumber(env.PORT, 3456, 'PORT'),
     maxDurationSeconds: parsePositiveNumber(env.MAX_DURATION_SECONDS, 10, 'MAX_DURATION_SECONDS'),
+    maxImageAudioSeconds: parsePositiveNumber(env.MAX_IMAGE_AUDIO_SECONDS, 15, 'MAX_IMAGE_AUDIO_SECONDS'),
     maxInputSizeMb: parsePositiveNumber(env.MAX_INPUT_SIZE_MB, 20, 'MAX_INPUT_SIZE_MB'),
     maxConcurrentJobs: parsePositiveNumber(env.MAX_CONCURRENT_JOBS, 2, 'MAX_CONCURRENT_JOBS'),
     processingTimeoutMs: parsePositiveNumber(env.PROCESSING_TIMEOUT_MS, 45000, 'PROCESSING_TIMEOUT_MS'),

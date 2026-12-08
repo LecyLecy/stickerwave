@@ -1,11 +1,14 @@
 import fs from 'node:fs/promises'
+import { createHmac } from 'node:crypto'
 import {
   encodeWAMessage,
   generateMessageIDV2,
+  getMediaKeys,
   prepareWAMessageMedia,
   proto
 } from '@whiskeysockets/baileys'
 import {
+  createWrappedAudioSticker,
   extractAudioStickerInfo,
   inspectWireFields,
   patchAudioStickerProto,
@@ -17,11 +20,32 @@ patchAudioStickerProto()
 
 export const AUDIO_STICKER_VARIANTS = Object.freeze({
   A: 'a', // Direct StickerMessage.audioMessage (field 26) with ptt: true
-  B: 'b', // Wrapped in Message.audioStickerMessage (field 134) — verified NOT rendered by WA
-  C: 'c'  // Direct StickerMessage.audioMessage (field 26) with ptt: false — VERIFIED WORKING on Android Beta & WA Web
+  B: 'b', // Native sound sticker wrapper (field 134), with regular audio
+  C: 'c'  // Legacy direct StickerMessage.audioMessage (field 26) with ptt: false
 })
 
-export const DEFAULT_VERIFIED_VARIANT = AUDIO_STICKER_VARIANTS.C
+const DEFAULT_AUDIO_STICKER_VARIANT = AUDIO_STICKER_VARIANTS.B
+const AUDIO_STREAM_BLOCK_BYTES = 64 * 1024
+const MEDIA_MAC_BYTES = 10
+
+async function makeAudioStreamingSidecar(uploadedMedia, mediaKey) {
+  if (!uploadedMedia || uploadedMedia.length <= MEDIA_MAC_BYTES || !mediaKey?.length) {
+    throw new Error('Gagal menyiapkan data streaming audio stiker.')
+  }
+
+  const { iv, macKey } = await getMediaKeys(mediaKey, 'audio')
+  // The upload ends with a file-wide MAC. The sidecar authenticates individual ciphertext blocks.
+  const ciphertext = uploadedMedia.subarray(0, -MEDIA_MAC_BYTES)
+  const blockMacs = []
+  let previousBlockTail = iv
+  for (let offset = 0; offset < ciphertext.length; offset += AUDIO_STREAM_BLOCK_BYTES) {
+    const block = ciphertext.subarray(offset, offset + AUDIO_STREAM_BLOCK_BYTES)
+    const mac = createHmac('sha256', macKey).update(previousBlockTail).update(block).digest()
+    blockMacs.push(mac.subarray(0, MEDIA_MAC_BYTES))
+    previousBlockTail = block.subarray(-16)
+  }
+  return Buffer.concat(blockMacs)
+}
 
 /**
  * Verifies that an outgoing proto.Message actually retains the nested AudioMessage
@@ -75,14 +99,15 @@ export async function sendNativeAudioSticker(sock, jid, {
   height = 512,
   seconds,
   emojis = '🔊',
-  variant = DEFAULT_VERIFIED_VARIANT,
+  variant = DEFAULT_AUDIO_STICKER_VARIANT,
   quotedMessage = null,
   onBeforeRelay = null
 }) {
   const stickerBytes = stickerBuffer || (await fs.readFile(stickerPath))
   const audioBytes = audioBuffer || (await fs.readFile(audioPath))
 
-  const ptt = variant !== AUDIO_STICKER_VARIANTS.C
+  const useNativeWrapper = variant === AUDIO_STICKER_VARIANTS.B
+  const ptt = variant === AUDIO_STICKER_VARIANTS.A
 
   // 1. Encrypt & upload sticker via WhatsApp Image Keys pipeline
   const preparedSticker = await prepareWAMessageMedia(
@@ -104,21 +129,29 @@ export async function sendNativeAudioSticker(sock, jid, {
   }
 
   // 2. Encrypt & upload audio separately via WhatsApp Audio Keys pipeline
+  let encryptedAudio
   const preparedAudio = await prepareWAMessageMedia(
     {
       audio: audioBytes,
       mimetype: 'audio/ogg; codecs=opus',
-      ptt,
-      ...(typeof seconds === 'number' && seconds > 0 ? { seconds: Math.round(seconds) } : {})
+      ...(!useNativeWrapper ? { ptt } : {}),
+      ...(typeof seconds === 'number' && seconds > 0 ? { seconds: Math.max(1, Math.round(seconds)) } : {})
     },
     {
-      upload: sock.waUploadToServer,
+      upload: async (encryptedPath, options) => {
+        if (useNativeWrapper) encryptedAudio = await fs.readFile(encryptedPath)
+        return sock.waUploadToServer(encryptedPath, options)
+      },
       logger: baileysLogger
     }
   )
 
   if (!preparedAudio?.audioMessage) {
     throw new Error('Gagal menyiapkan media audio (audioMessage kosong).')
+  }
+  if (useNativeWrapper) {
+    const { audioMessage } = preparedAudio
+    audioMessage.streamingSidecar = await makeAudioStreamingSidecar(encryptedAudio, audioMessage.mediaKey)
   }
 
   // 3. Construct combined native Audio Sticker Protobuf payload
@@ -143,32 +176,15 @@ export async function sendNativeAudioSticker(sock, jid, {
   const messageId = generateMessageIDV2(sock.user?.id)
   if (onBeforeRelay) onBeforeRelay(messageId)
 
-  let message
-  const relayOptions = { messageId }
-
-  if (variant === AUDIO_STICKER_VARIANTS.B) {
-    message = proto.Message.fromObject({
-      audioStickerMessage: {
-        message: {
-          stickerMessage: stickerPayload
-        }
-      }
-    })
-    relayOptions.additionalAttributes = {
-      type: 'media',
-      mediatype: 'sticker'
-    }
-  } else {
-    message = proto.Message.fromObject({
-      stickerMessage: stickerPayload
-    })
-  }
+  const message = useNativeWrapper
+    ? createWrappedAudioSticker(stickerPayload)
+    : proto.Message.fromObject({ stickerMessage: stickerPayload })
 
   // 4. Verify serialized wire bytes BEFORE sending to WhatsApp servers
   const verification = verifyEncodedAudioSticker(message)
 
   // 5. Relay raw Protobuf message through Baileys socket
-  const relayedId = await sock.relayMessage(jid, message, relayOptions)
+  const relayedId = await sock.relayMessage(jid, message, { messageId })
 
   return {
     messageId: relayedId || messageId,

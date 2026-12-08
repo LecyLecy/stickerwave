@@ -44,7 +44,7 @@ npm start
 3. Once connected, the studio editor opens automatically.
 4. Pick an image or video, trim the timeline, optionally add custom audio, enter a **Sticker Name**, and click **Kirim ke Chat Pribadi**.
 
-> **Note on Audio Sticker Playback:** Native WhatsApp Audio Stickers (tapping the speaker icon to hear sound) are supported on **WhatsApp Web** and **WhatsApp Android Beta / latest releases** that have the native audio sticker feature enabled.
+> **Audio sticker playback** requires a WhatsApp version and account with sound stickers enabled. Tap the speaker icon to play the sound. If an older Stickerwave favorite is silent, try playing the original in chat. If that also fails, create a fresh sticker and save it from the new message.
 
 ---
 
@@ -55,7 +55,8 @@ Copy `.env.example` to `.env` if you want to customize defaults:
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `PORT` | `3456` | Local web UI port |
-| `MAX_DURATION_SECONDS` | `10` | Maximum sticker clip duration in seconds |
+| `MAX_DURATION_SECONDS` | `10` | Maximum video sticker clip duration in seconds |
+| `MAX_IMAGE_AUDIO_SECONDS` | `15` | Maximum audio duration in seconds when the sticker uses a still image |
 | `MAX_INPUT_SIZE_MB` | `20` | Maximum upload file size per media file |
 | `STICKER_AUTHOR` | `Adin` | Publisher watermark written into sticker EXIF |
 | `STICKER_CROP_MODE` | `center` | Default 1:1 crop mode (`center`, `top`, `bottom`, `left`, `right`, `none`) |

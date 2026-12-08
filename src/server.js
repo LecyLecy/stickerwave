@@ -1,11 +1,10 @@
 import fs from 'node:fs/promises'
 import http from 'node:http'
 import path from 'node:path'
-import { proto } from '@whiskeysockets/baileys'
 import { config as defaultConfig } from './config.js'
-import { patchAudioStickerProto } from './proto/audio-sticker-proto.js'
+import { createWrappedAudioSticker, patchAudioStickerProto } from './proto/audio-sticker-proto.js'
+import { wrapStillStickerAsAnimation } from './services/sticker-exif.js'
 import {
-  DEFAULT_VERIFIED_VARIANT,
   sendNativeAudioSticker,
   sendNormalSticker,
   verifyEncodedAudioSticker
@@ -149,6 +148,7 @@ export function createDesktopServer({
     return {
       ...waStatus,
       maxDurationSeconds: config.maxDurationSeconds,
+      maxImageAudioSeconds: config.maxImageAudioSeconds,
       maxInputSizeMb: config.maxInputSizeMb,
       defaultAuthor: config.stickerAuthor || 'Adin'
     }
@@ -248,7 +248,8 @@ export function createDesktopServer({
     const cropMode = normalizeCropMode(formData.get('cropMode'), 'center')
     const cropX = parseOptionalNumber(formData.get('cropX'), null)
     const cropY = parseOptionalNumber(formData.get('cropY'), null)
-    const fps = parseOptionalNumber(formData.get('fps'), 12)
+    const zoom = parseOptionalNumber(formData.get('zoom'), 1)
+    const fps = parseOptionalNumber(formData.get('fps'), 15)
     const quality = parseOptionalNumber(formData.get('quality'), 65)
     const visualStart = Math.max(0, parseOptionalNumber(formData.get('visualStart'), 0))
     const visualEnd = parseOptionalNumber(formData.get('visualEnd'), null)
@@ -317,6 +318,7 @@ export function createDesktopServer({
             crop: cropMode,
             cropX,
             cropY,
+            zoom,
             packName: stickerName,
             author,
             emojis: willHaveAudio ? ['🔊'] : ['✨'],
@@ -349,6 +351,7 @@ export function createDesktopServer({
             crop: cropMode,
             cropX,
             cropY,
+            zoom,
             packName: stickerName,
             author,
             emojis: hasCustomAudio ? ['🔊'] : ['✨'],
@@ -356,26 +359,27 @@ export function createDesktopServer({
           })
 
           if (hasCustomAudio) {
-            const totalAudioDur = customAudioProbe.durationSeconds > 0 ? customAudioProbe.durationSeconds : config.maxDurationSeconds
+            const audioLimit = config.maxImageAudioSeconds
+            const totalAudioDur = customAudioProbe.durationSeconds > 0 ? customAudioProbe.durationSeconds : audioLimit
             const effectiveAudioEnd = audioEnd !== null
               ? Math.min(totalAudioDur, audioEnd)
-              : Math.min(totalAudioDur, audioStart + config.maxDurationSeconds)
+              : Math.min(totalAudioDur, audioStart + audioLimit)
             const requestedAudioDur = effectiveAudioEnd - audioStart
 
             if (requestedAudioDur < 0.3) {
               throw new MediaError('AUDIO_TOO_SHORT', 'Durasi potongan audio minimal 0.3 detik.')
             }
-            if (requestedAudioDur > config.maxDurationSeconds + 0.05) {
+            if (requestedAudioDur > audioLimit + 0.05) {
               throw new MediaError(
                 'AUDIO_TOO_LONG',
-                `Durasi maksimal audio adalah ${config.maxDurationSeconds} detik.`
+                `Durasi maksimal audio stiker gambar adalah ${audioLimit} detik.`
               )
             }
 
             audioResult = await convertToStickerAudio(customAudioPath, audioOut, {
               start: audioStart,
               duration: requestedAudioDur,
-              maxDurationSeconds: config.maxDurationSeconds,
+              maxDurationSeconds: audioLimit,
               maxInputSizeMb: config.maxInputSizeMb
             })
             targetDuration = audioResult.durationSeconds
@@ -384,30 +388,30 @@ export function createDesktopServer({
         }
 
         const hasAudio = Boolean(audioResult)
+        const stickerBuffer = hasAudio && !stickerResult.isAnimated
+          ? wrapStillStickerAsAnimation(stickerResult.buffer, audioResult.durationSeconds * 1000)
+          : stickerResult.buffer
+        const wireIsAnimated = stickerResult.isAnimated || hasAudio
 
         if (dryRun) {
           let protoVerified = false
           if (hasAudio) {
-            const testMsg = proto.Message.fromObject({
-              stickerMessage: {
-                url: 'https://mmg.whatsapp.net/dryrun-sticker',
-                mimetype: 'image/webp',
-                fileLength: stickerResult.sizeBytes,
-                width: stickerResult.width,
-                height: stickerResult.height,
-                isAnimated: stickerResult.isAnimated,
-                emojis: '🔊',
-                audioMessage: {
-                  url: 'https://mmg.whatsapp.net/dryrun-audio',
-                  mimetype: audioResult.mimetype,
-                  fileLength: audioResult.sizeBytes,
-                  seconds: audioResult.seconds,
-                  ptt: false
-                }
+            const testMsg = createWrappedAudioSticker({
+              url: 'https://mmg.whatsapp.net/dryrun-sticker',
+              mimetype: 'image/webp',
+              fileLength: stickerBuffer.length,
+              width: stickerResult.width,
+              height: stickerResult.height,
+              isAnimated: wireIsAnimated,
+              audioMessage: {
+                url: 'https://mmg.whatsapp.net/dryrun-audio',
+                mimetype: audioResult.mimetype,
+                fileLength: audioResult.sizeBytes,
+                seconds: audioResult.seconds
               }
             })
             const verify = verifyEncodedAudioSticker(testMsg)
-            protoVerified = Boolean(verify.hasField26)
+            protoVerified = verify.hasField26 && verify.hasField134
           }
 
           return {
@@ -419,7 +423,7 @@ export function createDesktopServer({
             isAnimated: stickerResult.isAnimated,
             hasAudio,
             audioSource,
-            stickerBytes: stickerResult.sizeBytes,
+            stickerBytes: stickerBuffer.length,
             audioBytes: audioResult?.sizeBytes || 0,
             videoDurationSeconds: stickerResult.isAnimated ? Number(targetDuration.toFixed(2)) : 0,
             audioDurationSeconds: audioResult ? Number(audioResult.durationSeconds.toFixed(2)) : 0,
@@ -433,17 +437,16 @@ export function createDesktopServer({
         let sendResult
         if (hasAudio) {
           sendResult = await sendNativeAudioSticker(sock, selfJid, {
-            stickerBuffer: stickerResult.buffer,
+            stickerBuffer,
             audioBuffer: audioResult.buffer,
-            isAnimated: stickerResult.isAnimated,
+            isAnimated: wireIsAnimated,
             width: stickerResult.width,
             height: stickerResult.height,
-            seconds: audioResult.seconds,
-            variant: DEFAULT_VERIFIED_VARIANT
+            seconds: audioResult.seconds
           })
         } else {
           sendResult = await sendNormalSticker(sock, selfJid, {
-            stickerBuffer: stickerResult.buffer,
+            stickerBuffer,
             isAnimated: stickerResult.isAnimated,
             width: stickerResult.width,
             height: stickerResult.height
@@ -456,7 +459,7 @@ export function createDesktopServer({
             isAnimated: stickerResult.isAnimated,
             hasAudio,
             audioSource,
-            stickerBytes: stickerResult.sizeBytes,
+            stickerBytes: stickerBuffer.length,
             audioBytes: audioResult?.sizeBytes || 0
           },
           'Stiker berhasil dikirim ke chat pribadi dari Desktop Studio'
@@ -470,7 +473,7 @@ export function createDesktopServer({
           isAnimated: stickerResult.isAnimated,
           hasAudio,
           audioSource,
-          stickerBytes: stickerResult.sizeBytes,
+          stickerBytes: stickerBuffer.length,
           audioBytes: audioResult?.sizeBytes || 0,
           durationSeconds: Number((audioResult?.durationSeconds || targetDuration || 0).toFixed(2))
         }

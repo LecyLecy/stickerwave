@@ -3,6 +3,7 @@
 
   const state = {
     maxDurationSeconds: 10,
+    maxImageAudioSeconds: 15,
     maxInputSizeMb: 20,
     defaultAuthor: 'Adin',
     wa: {
@@ -28,6 +29,8 @@
     cropMode: 'center', // center | top | bottom | left | right | none | custom
     cropX: 0.5,
     cropY: 0.5,
+    cropZoom: 1,
+    visualZoomSupported: false,
 
     // Optional custom audio (overrides original video audio)
     audioFile: null,
@@ -44,7 +47,7 @@
 
     // Form
     stickerName: '',
-    fps: 12,
+    fps: 15,
     sending: false
   }
 
@@ -192,8 +195,9 @@
 
     if (data.maxDurationSeconds) {
       state.maxDurationSeconds = Number(data.maxDurationSeconds)
-      el.maxDurationBadge.textContent = `Maks durasi: ${state.maxDurationSeconds}d`
     }
+    if (data.maxImageAudioSeconds) state.maxImageAudioSeconds = Number(data.maxImageAudioSeconds)
+    el.maxDurationBadge.textContent = `Maks: video ${state.maxDurationSeconds}d · audio gambar ${state.maxImageAudioSeconds}d`
     if (data.maxInputSizeMb) {
       state.maxInputSizeMb = Number(data.maxInputSizeMb)
     }
@@ -357,6 +361,10 @@
     state.cropMode = 'center'
     state.cropX = 0.5
     state.cropY = 0.5
+    state.cropZoom = 1
+    state.visualZoomSupported = false
+    state.visualWidth = 0
+    state.visualHeight = 0
 
     if (isVideo) {
       state.visualType = 'video'
@@ -372,6 +380,7 @@
 
         state.visualWidth = el.previewVideo.videoWidth || 512
         state.visualHeight = el.previewVideo.videoHeight || 512
+        state.visualZoomSupported = true
         state.videoDuration = dur
         state.videoStart = 0
         state.videoEnd = Math.min(dur, state.maxDurationSeconds)
@@ -398,9 +407,18 @@
       el.previewImage.classList.remove('hidden')
       el.previewImage.src = objectUrl
 
-      el.previewImage.onload = () => {
+      el.previewImage.onload = async () => {
+        if (state.visualFile !== file) return
         state.visualWidth = el.previewImage.naturalWidth || 512
         state.visualHeight = el.previewImage.naturalHeight || 512
+        if (mime === 'image/webp' || nameLower.endsWith('.webp')) {
+          const header = new Uint8Array(await file.slice(0, 21).arrayBuffer().catch(() => new ArrayBuffer(0)))
+          if (state.visualFile !== file) return
+          const extended = new TextDecoder().decode(header.subarray(12, 16)) === 'VP8X'
+          state.visualZoomSupported = header.length === 21 && !(extended && (header[20] & 0x02))
+        } else {
+          state.visualZoomSupported = true
+        }
         updateVisualHeaderUI()
         applyCropPreviewUI()
         syncAudioWithVisualMode()
@@ -413,6 +431,7 @@
     el.previewWorkspace.classList.remove('hidden')
     el.visualActions.classList.remove('hidden')
     updateCropPresetButtons()
+    applyCropPreviewUI()
   }
 
   function updateVisualHeaderUI() {
@@ -492,7 +511,7 @@
     el.previewAudio.onloadedmetadata = () => {
       const dur = Number.isFinite(el.previewAudio.duration) && el.previewAudio.duration > 0
         ? el.previewAudio.duration
-        : state.maxDurationSeconds
+        : state.maxImageAudioSeconds
 
       state.audioDuration = dur
       state.audioStart = 0
@@ -517,7 +536,7 @@
   /**
    * Synchronizes the audio window with the current visual mode:
    * - If visual is VIDEO: audio duration is LOCKED to (videoEnd - videoStart), user drags ONLY start point!
-   * - If visual is IMAGE (or none): user can drag both audioStart and audioEnd up to maxDurationSeconds.
+   * - If visual is IMAGE (or none): user can drag both audioStart and audioEnd up to maxImageAudioSeconds.
    */
   function syncAudioWithVisualMode(resetRange = false) {
     if (!state.audioFile || state.audioDuration <= 0) {
@@ -532,7 +551,7 @@
       state.audioStart = clamp(resetRange ? 0 : state.audioStart, 0, maxStart)
       state.audioEnd = Math.min(state.audioDuration, state.audioStart + lockedDur)
     } else {
-      const maxDur = Math.min(state.maxDurationSeconds, state.audioDuration)
+      const maxDur = Math.min(state.maxImageAudioSeconds, state.audioDuration)
       if (resetRange || state.audioEnd <= state.audioStart) {
         state.audioStart = 0
         state.audioEnd = maxDur
@@ -578,7 +597,8 @@
 
   function setCropPreset(mode) {
     state.cropMode = mode
-    if (mode === 'center') { state.cropX = 0.5; state.cropY = 0.5 }
+    state.cropZoom = 1
+    if (mode === 'center' || mode === 'none') { state.cropX = 0.5; state.cropY = 0.5 }
     else if (mode === 'top') { state.cropX = 0.5; state.cropY = 0 }
     else if (mode === 'bottom') { state.cropX = 0.5; state.cropY = 1 }
     else if (mode === 'left') { state.cropX = 0; state.cropY = 0.5 }
@@ -593,16 +613,32 @@
     })
   }
 
+  function previewScale(zoom = state.cropZoom) {
+    const ratio = (state.visualWidth || 1) / (state.visualHeight || 1)
+    const fit = state.cropMode === 'none' ? Math.min(1, 1 / ratio) : Math.max(1, 1 / ratio)
+    return { width: ratio * fit * zoom, height: fit * zoom }
+  }
+
+  function previewOffset(size, position) {
+    return (1 - size) * (size > 1 ? position : 0.5)
+  }
+
   function applyCropPreviewUI() {
-    const isNone = state.cropMode === 'none'
-    const targets = [el.previewImage, el.previewVideo]
-    for (const media of targets) {
-      media.classList.toggle('fit-contain', isNone)
-      media.style.objectPosition = `${(state.cropX * 100).toFixed(2)}% ${(state.cropY * 100).toFixed(2)}%`
+    const { width, height } = previewScale()
+    for (const media of [el.previewImage, el.previewVideo]) {
+      media.style.width = `${width * 100}%`
+      media.style.height = `${height * 100}%`
+      media.style.left = `${previewOffset(width, state.cropX) * 100}%`
+      media.style.top = `${previewOffset(height, state.cropY) * 100}%`
     }
-    el.stickerFrame.classList.toggle('draggable', !isNone && Boolean(state.visualFile))
-    el.cropGrid.classList.toggle('hidden', isNone)
-    el.cropDragHint.classList.toggle('hidden', isNone)
+    const canDrag = state.visualZoomSupported && (width > 1 || height > 1)
+    el.stickerFrame.classList.toggle('draggable', canDrag)
+    el.cropGrid.classList.toggle('hidden', !canDrag)
+    el.cropDragHint.classList.toggle('hidden', !state.visualZoomSupported)
+    el.cropDragHint.textContent = `Scroll untuk zoom · ${Math.round(state.cropZoom * 100)}% · Geser untuk crop`
+    el.stickerFrame.title = state.visualZoomSupported
+      ? 'Scroll untuk zoom, geser untuk mengatur posisi'
+      : 'Zoom tidak tersedia untuk WebP animasi'
   }
 
   function initCropDrag() {
@@ -612,8 +648,32 @@
     let originCropX = 0.5
     let originCropY = 0.5
 
+    el.stickerFrame.addEventListener('wheel', (e) => {
+      if (!state.visualZoomSupported || !state.visualFile || e.ctrlKey || e.deltaY === 0) return
+      e.preventDefault()
+      if (dragging) return
+      const deltaUnit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? el.stickerFrame.clientHeight : 1
+      const zoom = clamp(state.cropZoom * Math.exp(-clamp(e.deltaY * deltaUnit, -120, 120) * 0.002), 1, 4)
+      if (zoom === state.cropZoom) return
+      const rect = el.stickerFrame.getBoundingClientRect()
+      const oldSize = previewScale()
+      const size = previewScale(zoom)
+      const x = (e.clientX - rect.left - el.stickerFrame.clientLeft) / el.stickerFrame.clientWidth
+      const y = (e.clientY - rect.top - el.stickerFrame.clientTop) / el.stickerFrame.clientHeight
+      const anchor = (point, oldLength, length, position) => {
+        if (length <= 1) return position
+        const sourcePoint = (point - previewOffset(oldLength, position)) / oldLength
+        return clamp((point - sourcePoint * length) / (1 - length), 0, 1)
+      }
+      state.cropX = anchor(x, oldSize.width, size.width, state.cropX)
+      state.cropY = anchor(y, oldSize.height, size.height, state.cropY)
+      state.cropZoom = zoom
+      if (state.cropMode !== 'none') state.cropMode = 'custom'
+      updateCropPresetButtons()
+      applyCropPreviewUI()
+    }, { passive: false })
     el.stickerFrame.addEventListener('pointerdown', (e) => {
-      if (!state.visualFile || state.cropMode === 'none') return
+      if (!el.stickerFrame.classList.contains('draggable') || e.button !== 0) return
       dragging = true
       startClientX = e.clientX
       startClientY = e.clientY
@@ -625,13 +685,16 @@
 
     el.stickerFrame.addEventListener('pointermove', (e) => {
       if (!dragging) return
-      const rect = el.stickerFrame.getBoundingClientRect()
-      const dx = (e.clientX - startClientX) / Math.max(120, rect.width)
-      const dy = (e.clientY - startClientY) / Math.max(120, rect.height)
-      // Dragging image right reveals the left part (lower object-position %)
-      state.cropX = clamp(originCropX - dx * 1.4, 0, 1)
-      state.cropY = clamp(originCropY - dy * 1.4, 0, 1)
-      state.cropMode = 'custom'
+      const { width, height } = previewScale()
+      if (width > 1) {
+        const dx = (e.clientX - startClientX) / (el.stickerFrame.clientWidth * (width - 1))
+        state.cropX = clamp(originCropX - dx, 0, 1)
+      }
+      if (height > 1) {
+        const dy = (e.clientY - startClientY) / (el.stickerFrame.clientHeight * (height - 1))
+        state.cropY = clamp(originCropY - dy, 0, 1)
+      }
+      if (state.cropMode !== 'none') state.cropMode = 'custom'
       updateCropPresetButtons()
       applyCropPreviewUI()
     })
@@ -846,7 +909,7 @@
         el.audioRightGrip.classList.add('hidden')
         el.audioRightLock.classList.remove('hidden')
       } else {
-        el.audioModeBadge.textContent = `Durasi audio: ${fmtSec(audioClipDur)} / maks ${state.maxDurationSeconds}d`
+        el.audioModeBadge.textContent = `Durasi audio: ${fmtSec(audioClipDur)} / maks ${state.maxImageAudioSeconds}d`
         el.audioHandleRight.classList.remove('locked')
         el.audioHandleRight.title = 'Geser titik akhir audio'
         el.audioRightGrip.classList.remove('hidden')
@@ -867,7 +930,7 @@
       el.previewTimeReadout.textContent = `${fmtSec(0)} / ${fmtSec(vDur)}`
     } else if (hasAudio) {
       const aDur = state.audioEnd - state.audioStart
-      el.timelineTip.textContent = `Geser handle Audio untuk memilih suara stiker gambar (maksimal ${state.maxDurationSeconds} detik).`
+      el.timelineTip.textContent = `Geser handle Audio untuk memilih suara stiker gambar (maksimal ${state.maxImageAudioSeconds} detik).`
       el.timelineSummary.textContent = `Audio ${fmtSec(state.audioStart)}→${fmtSec(state.audioEnd)} (${fmtSec(aDur)})`
       el.previewTimeReadout.textContent = `${fmtSec(0)} / ${fmtSec(aDur)}`
     } else {
@@ -948,7 +1011,7 @@
 
     // 2. Audio Track Dragging
     // When visual is VIDEO: left handle AND body both drag ONLY the start offset (locked duration = videoEnd - videoStart).
-    // When visual is IMAGE: left handle trims start, right handle trims end (up to maxDurationSeconds), body slides window.
+    // When visual is IMAGE: left handle trims start, right handle trims end, body slides window.
     function attachAudioDrag(targetEl, mode) {
       targetEl.addEventListener('pointerdown', (e) => {
         if (!state.audioFile || state.audioDuration <= 0) return
@@ -967,7 +1030,7 @@
         const origStart = state.audioStart
         const origEnd = state.audioEnd
         const total = state.audioDuration
-        const maxDur = Math.min(state.maxDurationSeconds, total)
+        const maxDur = Math.min(state.maxImageAudioSeconds, total)
 
         targetEl.setPointerCapture(e.pointerId)
 
@@ -1196,10 +1259,11 @@
       formData.append('stickerName', trimmedName)
       formData.append('visual', state.visualFile, state.visualFile.name)
       formData.append('cropMode', state.cropMode)
-      if (state.cropMode !== 'none') {
+      if (state.cropMode !== 'none' || state.cropZoom > 1) {
         formData.append('cropX', state.cropX.toFixed(4))
         formData.append('cropY', state.cropY.toFixed(4))
       }
+      if (state.cropZoom > 1) formData.append('zoom', state.cropZoom.toFixed(4))
 
       if (state.visualType === 'video') {
         formData.append('visualStart', state.videoStart.toFixed(3))
@@ -1352,7 +1416,7 @@
     })
 
     el.fpsSelect.addEventListener('change', (e) => {
-      state.fps = Number(e.target.value) || 12
+      state.fps = Number(e.target.value) || 15
     })
 
     el.sendBtn.addEventListener('click', sendSticker)

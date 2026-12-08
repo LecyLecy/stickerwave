@@ -220,16 +220,18 @@ export function parseCropFromArgs(args = [], fallback = config.stickerCropMode |
   return normalizeCropMode(fallback, 'center')
 }
 
-export function buildVisualFilter(canvas, cropMode = 'center', fps = null, { cropX = null, cropY = null } = {}) {
+export function buildVisualFilter(canvas, cropMode = 'center', fps = null, { cropX = null, cropY = null, zoom = 1 } = {}) {
   const mode = normalizeCropMode(cropMode)
+  const scaledCanvas = Math.round(canvas * Math.min(4, Math.max(1, Number(zoom) || 1)))
   const parts = []
   if (fps) parts.push(`fps=${fps}`)
 
   if (mode === 'none') {
     parts.push(
-      `scale=${canvas}:${canvas}:force_original_aspect_ratio=decrease:flags=lanczos`,
+      `scale=${scaledCanvas}:${scaledCanvas}:force_original_aspect_ratio=decrease:flags=lanczos`,
       'format=rgba',
-      `pad=${canvas}:${canvas}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`
+      `pad=max(iw\\,${canvas}):max(ih\\,${canvas}):(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
+      `crop=${canvas}:${canvas}:(iw-${canvas})*${clampUnit(cropX ?? 0.5).toFixed(4)}:(ih-${canvas})*${clampUnit(cropY ?? 0.5).toFixed(4)}`
     )
     return parts.join(',')
   }
@@ -250,7 +252,7 @@ export function buildVisualFilter(canvas, cropMode = 'center', fps = null, { cro
   }
 
   parts.push(
-    `scale=${canvas}:${canvas}:force_original_aspect_ratio=increase:flags=lanczos`,
+    `scale=${scaledCanvas}:${scaledCanvas}:force_original_aspect_ratio=increase:flags=lanczos`,
     cropExpr,
     'format=rgba'
   )
@@ -265,12 +267,13 @@ export async function convertToStaticSticker(inputPath, outPath, {
   crop = config.stickerCropMode,
   cropX = null,
   cropY = null,
+  zoom = 1,
   packName = config.stickerPackName,
   author = config.stickerAuthor,
   emojis = ['🔊']
 } = {}) {
   const cropMode = normalizeCropMode(crop)
-  const vf = buildVisualFilter(512, cropMode, null, { cropX, cropY })
+  const vf = buildVisualFilter(512, cropMode, null, { cropX, cropY, zoom })
 
   return mediaJobQueue.run(async () => {
     const qualities = [Math.min(95, Math.max(20, quality)), 65, 50, 35]
@@ -313,11 +316,12 @@ export async function convertToStaticSticker(inputPath, outPath, {
 export async function convertToAnimatedSticker(inputPath, outPath, {
   start = 0,
   duration = config.maxDurationSeconds,
-  fps = 12,
+  fps = 15,
   quality = 65,
   crop = config.stickerCropMode,
   cropX = null,
   cropY = null,
+  zoom = 1,
   packName = config.stickerPackName,
   author = config.stickerAuthor,
   emojis = ['🔊']
@@ -325,7 +329,7 @@ export async function convertToAnimatedSticker(inputPath, outPath, {
   const cropMode = normalizeCropMode(crop)
   const safeStart = Math.max(0, Number(start) || 0)
   const safeDuration = Math.min(config.maxDurationSeconds, Math.max(0.3, Number(duration) || config.maxDurationSeconds))
-  const safeFps = Math.min(20, Math.max(6, Number(fps) || 12))
+  const safeFps = Math.min(20, Math.max(6, Number(fps) || 15))
   const safeQuality = Math.min(90, Math.max(20, Number(quality) || 65))
 
   // Progressive compression ladder preserving user-selected duration first, only shortening as last resort
@@ -343,7 +347,7 @@ export async function convertToAnimatedSticker(inputPath, outPath, {
 
     for (const attempt of attempts) {
       appliedDuration = attempt.dur
-      const vf = buildVisualFilter(attempt.canvas, cropMode, attempt.fps, { cropX, cropY })
+      const vf = buildVisualFilter(attempt.canvas, cropMode, attempt.fps, { cropX, cropY, zoom })
 
       const args = ['-y']
       if (safeStart > 0) args.push('-ss', safeStart.toFixed(3))
@@ -394,6 +398,9 @@ export async function convertVisualToSticker(inputPath, outPath, options = {}) {
   if (probe.isWebp) {
     const raw = await fs.readFile(inputPath)
     if (probe.isAnimated) {
+      if (Number(options.zoom) > 1) {
+        throw new MediaError('ANIMATED_WEBP_ZOOM', 'Zoom untuk WebP animasi belum didukung. Gunakan GIF atau video untuk zoom.')
+      }
       const withExif = injectStickerExif(raw, {
         packName: options.packName || config.stickerPackName,
         author: options.author || config.stickerAuthor,
@@ -455,13 +462,15 @@ export async function convertToStickerAudio(inputPath, outPath, {
     args.push(
       '-i', inputPath,
       '-t', effectiveDuration.toFixed(3),
-      '-vn',
+      '-map', '0:a:0',
+      '-map_metadata', '-1',
       '-af', 'alimiter=limit=0.95',
       '-c:a', 'libopus',
       '-b:a', '32k',
       '-ac', '1',
       '-ar', '48000',
       '-application', 'voip',
+      '-f', 'ogg',
       outPath
     )
 
@@ -473,8 +482,14 @@ export async function convertToStickerAudio(inputPath, outPath, {
     }
 
     const outProbe = await inspectMediaFile(outPath, { maxInputSizeMb })
-    if (!outProbe.hasAudio || outProbe.durationSeconds <= 0) {
-      throw new MediaError('INVALID_OUTPUT_AUDIO', 'Audio hasil konversi kosong atau tidak valid.')
+    if (
+      outProbe.durationSeconds <= 0 ||
+      outProbe.formatName !== 'ogg' ||
+      outProbe.audioCodec !== 'opus' ||
+      outProbe.sampleRate !== 48000 ||
+      outProbe.channels !== 1
+    ) {
+      throw new MediaError('INVALID_OUTPUT_AUDIO', 'Audio hasil konversi harus berupa Ogg Opus mono 48 kHz.')
     }
 
     const buffer = await fs.readFile(outPath)

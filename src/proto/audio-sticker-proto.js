@@ -22,6 +22,15 @@ export const PROTO_FIELDS = Object.freeze({
 
 let patched = false
 
+export function createWrappedAudioSticker(stickerPayload) {
+  const message = proto.Message.fromObject({
+    audioStickerMessage: { message: { stickerMessage: { premium: 0, ...stickerPayload } } }
+  })
+  // Baileys uses this field to classify the encrypted stanza as a sticker.
+  message.stickerMessage = message.audioStickerMessage.message.stickerMessage
+  return message
+}
+
 function extractSliceForRescan(readerOrBytes, length) {
   if (readerOrBytes instanceof $Reader) {
     const start = readerOrBytes.pos
@@ -162,7 +171,10 @@ export function patchAudioStickerProto() {
   const origMessageEncode = Message.encode
   Message.encode = function encodeMessagePatched(m, w) {
     if (!w) w = $Writer.create()
-    origMessageEncode.call(this, m, w)
+    // Send only the wrapped sticker. The duplicate exists solely for relay classification.
+    const needsRelayAlias = m?.stickerMessage &&
+      m.stickerMessage === m.audioStickerMessage?.message?.stickerMessage
+    origMessageEncode.call(this, needsRelayAlias ? { ...m, stickerMessage: null } : m, w)
     if (m && m.audioStickerMessage != null && Object.prototype.hasOwnProperty.call(m, 'audioStickerMessage')) {
       FutureProofMessage.encode(
         m.audioStickerMessage,

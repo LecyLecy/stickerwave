@@ -1,10 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
+import { createDecipheriv } from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
+import { getMediaKeys } from '@whiskeysockets/baileys'
 import { config as baseConfig } from '../src/config.js'
 import { createDesktopServer } from '../src/server.js'
 
@@ -21,6 +23,7 @@ let baseUrl
 let mockWaConnected = true
 let logoutCount = 0
 const relayedMessages = []
+let encryptedSticker
 
 const mockWhatsapp = {
   getStatus: () => ({
@@ -36,10 +39,13 @@ const mockWhatsapp = {
     mockWaConnected
       ? {
           user: { id: '6281234567890:1@s.whatsapp.net' },
-          waUploadToServer: async () => ({
-            mediaUrl: 'https://mmg.whatsapp.net/mock-upload',
-            directPath: '/v/t62.15575-24/mock'
-          }),
+          waUploadToServer: async (filePath, { mediaType }) => {
+            if (mediaType === 'sticker') encryptedSticker = await fs.readFile(filePath)
+            return {
+              mediaUrl: 'https://mmg.whatsapp.net/mock-upload',
+              directPath: '/v/t62.15575-24/mock'
+            }
+          },
           relayMessage: async (jid, message, options) => {
             relayedMessages.push({ jid, message, options })
             return options?.messageId || 'MOCK_MSG_ID'
@@ -93,6 +99,7 @@ test.before(async () => {
     ...baseConfig,
     tempDir,
     maxDurationSeconds: 5,
+    maxImageAudioSeconds: 15,
     stickerAuthor: 'Adin'
   }
 
@@ -138,6 +145,7 @@ test('1. Serves Stickerwave UI with Connect-First QR Gate, logo, logout button, 
   assert.equal(status.connected, true)
   assert.equal(status.defaultAuthor, 'Adin')
   assert.equal(status.maxDurationSeconds, 5)
+  assert.equal(status.maxImageAudioSeconds, 15)
 })
 
 test('2. Rejects empty stickerName, missing visual, non-visual upload, and oversized duration', async () => {
@@ -279,6 +287,31 @@ test('5. Static image + custom audio and static image without audio both succeed
   assert.equal(d2.exifContainsAuthor, true)
 })
 
+test('still-image audio supports the 12-second Full crop workflow and enforces its own limit', async () => {
+  const audioPath = path.join(workDir, 'long-audio.wav')
+  await runFfmpeg(['-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=38', audioPath])
+  const form = new FormData()
+  form.set('stickerName', 'Cuplikan 12 detik')
+  form.set('visual', await fileToBlob(path.join(workDir, 'photo.png'), 'image/png'), 'photo.png')
+  form.set('audio', await fileToBlob(audioPath, 'audio/wav'), 'long-audio.wav')
+  form.set('cropMode', 'none')
+  form.set('audioStart', '20.2')
+  form.set('audioEnd', '32.2')
+  form.set('dryRun', 'true')
+
+  const response = await fetch(`${baseUrl}/api/send-sticker`, { method: 'POST', body: form })
+  assert.equal(response.status, 200)
+  const data = await response.json()
+  assert.equal(data.cropMode, 'none')
+  assert.equal(data.protoVerified, true)
+  assert.ok(Math.abs(data.audioDurationSeconds - 12) < 0.05)
+
+  form.set('audioEnd', '36.2')
+  const tooLong = await fetch(`${baseUrl}/api/send-sticker`, { method: 'POST', body: form })
+  assert.equal(tooLong.status, 400)
+  assert.equal((await tooLong.json()).code, 'AUDIO_TOO_LONG')
+})
+
 test('6. Live send relays native audio sticker directly to personal self-chat and cleans up all temp files', async () => {
   relayedMessages.length = 0
 
@@ -296,7 +329,21 @@ test('6. Live send relays native audio sticker directly to personal self-chat an
   assert.equal(data.author, 'Adin')
   assert.equal(relayedMessages.length, 1)
   assert.equal(relayedMessages[0].jid, '6281234567890@s.whatsapp.net')
-  assert.ok(relayedMessages[0].message.stickerMessage?.audioMessage, 'Nested audioMessage must be present in relayed message')
+  const sticker = relayedMessages[0].message.audioStickerMessage.message.stickerMessage
+  assert.ok(sticker.audioMessage, 'Nested audioMessage must be present in relayed message')
+  assert.equal(sticker.isAnimated, true, 'A still image with sound is sent as an animated sticker')
+  assert.equal(data.isAnimated, false, 'The editor still describes the input as a still image')
+
+  const { cipherKey, iv } = await getMediaKeys(sticker.mediaKey, 'sticker')
+  const decipher = createDecipheriv('aes-256-cbc', cipherKey, iv)
+  const webp = Buffer.concat([decipher.update(encryptedSticker.subarray(0, -10)), decipher.final()])
+  assert.equal(webp.length, data.stickerBytes)
+  assert.equal(webp.toString('ascii', 30, 34), 'ANIM')
+  assert.equal(webp.toString('ascii', 44, 48), 'ANMF')
+  assert.equal(webp.readUIntLE(58, 3) + 1, 512)
+  assert.equal(webp.readUIntLE(61, 3) + 1, 512)
+  assert.ok(webp.readUIntLE(64, 3) >= 2000, 'Frame spans the selected audio clip')
+  assert.ok(webp.includes(Buffer.from('Kirim Pribadi')), 'The animated WebP keeps the sticker name')
 
   // Verify disconnected state returns 503
   mockWaConnected = false

@@ -1,7 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
-import { proto, encodeWAMessage } from '@whiskeysockets/baileys'
+import fs from 'node:fs/promises'
+import { proto, encodeWAMessage, getMediaKeys } from '@whiskeysockets/baileys'
+import { sendNativeAudioSticker } from '../src/services/audio-sticker-sender.js'
 import {
   patchAudioStickerProto,
   inspectWireFields,
@@ -10,6 +12,58 @@ import {
 } from '../src/proto/audio-sticker-proto.js'
 
 patchAudioStickerProto()
+
+test('default send keeps sticker classification and sends native audio to linked devices', async () => {
+  const jid = '15550001111@s.whatsapp.net'
+  let uploadedAudio
+  let sent
+  const socket = {
+    user: { id: jid },
+    async waUploadToServer(filePath, { mediaType }) {
+      if (mediaType === 'audio') uploadedAudio = await fs.readFile(filePath)
+      return {
+        mediaUrl: `https://mmg.whatsapp.net/test-${mediaType}`,
+        directPath: `/test-${mediaType}`
+      }
+    },
+    async relayMessage(destination, message, { messageId }) {
+      assert.equal(destination, jid)
+      assert.ok(message.stickerMessage, 'Baileys needs a stickerMessage to set mediatype=sticker')
+      sent = proto.Message.decode(proto.Message.encode(message).finish())
+      const deviceCopy = proto.Message.decode(proto.Message.encode({
+        deviceSentMessage: { destinationJid: jid, message }
+      }).finish())
+      assert.deepEqual(deviceCopy.deviceSentMessage.message, sent)
+      return messageId
+    }
+  }
+
+  const result = await sendNativeAudioSticker(socket, jid, {
+    stickerBuffer: Buffer.from('test sticker bytes'),
+    audioBuffer: Buffer.alloc(66 * 1024, 42),
+    isAnimated: true,
+    seconds: 3
+  })
+
+  assert.equal(result.verification.hasField134, true)
+  assert.equal(result.verification.hasField26, true)
+  assert.equal(sent.stickerMessage, null, 'The wire message should only include the wrapped sticker')
+  const sticker = sent.audioStickerMessage.message.stickerMessage
+  assert.equal(sticker.isAnimated, true)
+  assert.ok(Object.hasOwn(sticker, 'premium'), 'The native wrapper should send premium status explicitly')
+  assert.equal(sticker.premium, 0)
+  const audio = sticker.audioMessage
+  assert.equal(audio.seconds, 3)
+  assert.equal(audio.mimetype, 'audio/ogg; codecs=opus')
+  assert.equal(Object.hasOwn(audio, 'ptt'), false)
+  const { iv, macKey } = await getMediaKeys(audio.mediaKey, 'audio')
+  const boundary = 64 * 1024
+  const expectedSidecar = Buffer.concat([
+    crypto.createHmac('sha256', macKey).update(iv).update(uploadedAudio.subarray(0, boundary)).digest().subarray(0, 10),
+    crypto.createHmac('sha256', macKey).update(uploadedAudio.subarray(boundary - 16, -10)).digest().subarray(0, 10)
+  ])
+  assert.deepEqual(Buffer.from(audio.streamingSidecar), expectedSidecar)
+})
 
 function createSampleMediaPayload() {
   return {

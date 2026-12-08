@@ -87,6 +87,39 @@ function encodeChunk(fourcc, data) {
   return Buffer.concat([header, data])
 }
 
+function encodeWebpChunks(chunks) {
+  const body = Buffer.concat(chunks.map(({ fourcc, data }) => encodeChunk(fourcc, data)))
+  const riffSize = Buffer.alloc(4)
+  riffSize.writeUInt32LE(4 + body.length, 0)
+  return Buffer.concat([RIFF_HEADER, riffSize, WEBP_HEADER, body])
+}
+
+// The static sticker converter already supplies an extended WebP with the canvas size and EXIF.
+export function wrapStillStickerAsAnimation(webpBuffer, durationMs) {
+  const chunks = parseWebpChunks(webpBuffer)
+  const header = chunks.find(({ fourcc }) => fourcc === 'VP8X')?.data
+  const imageChunks = chunks.filter(({ fourcc }) => ['ALPH', 'VP8 ', 'VP8L'].includes(fourcc))
+  if (header?.length !== 10 || !imageChunks.some(({ fourcc }) => fourcc !== 'ALPH')) {
+    throw new Error('Gambar stiker tidak bisa dikemas sebagai WebP animasi.')
+  }
+
+  const canvas = Buffer.from(header)
+  canvas[0] |= 0x02 // Animation flag
+  const frameHeader = Buffer.alloc(16)
+  canvas.copy(frameHeader, 6, 4, 10) // Full canvas, with zero X/Y offset
+  frameHeader.writeUIntLE(Math.min(0xffffff, Math.max(100, Math.round(durationMs))), 12, 3)
+  frameHeader[15] = 0x02 // Replace the canvas, preserving transparency
+  const frame = Buffer.concat([frameHeader, ...imageChunks.map(({ fourcc, data }) => encodeChunk(fourcc, data))])
+
+  return encodeWebpChunks([
+    { fourcc: 'VP8X', data: canvas },
+    ...chunks.filter(({ fourcc }) => fourcc === 'ICCP'),
+    { fourcc: 'ANIM', data: Buffer.alloc(6) },
+    { fourcc: 'ANMF', data: frame },
+    ...chunks.filter(({ fourcc }) => fourcc === 'EXIF' || fourcc === 'XMP ')
+  ])
+}
+
 /**
  * Injects WhatsApp Sticker EXIF metadata (pack name & author) into a static or animated WebP buffer
  * using pure Node.js RIFF chunk manipulation (no native WebP tooling required).
@@ -132,12 +165,7 @@ export function injectStickerExif(webpBuffer, metadata = {}) {
 
   filtered.push({ fourcc: 'EXIF', data: exifData })
 
-  const encodedChunks = filtered.map((c) => encodeChunk(c.fourcc, c.data))
-  const body = Buffer.concat(encodedChunks)
-  const riffSize = Buffer.alloc(4)
-  riffSize.writeUInt32LE(4 + body.length, 0)
-
-  return Buffer.concat([RIFF_HEADER, riffSize, WEBP_HEADER, body])
+  return encodeWebpChunks(filtered)
 }
 
 /**

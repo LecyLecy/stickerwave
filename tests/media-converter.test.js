@@ -243,5 +243,22 @@ test('Crop modes: center (default 1:1), top, bottom, left, right, and none (full
   assert.equal(vidRes.isAnimated, true)
   assert.equal(vidRes.cropMode, 'top')
   assert.equal(isAnimatedWebp(vidRes.buffer), true)
+  const frame = vidRes.buffer.indexOf('ANMF', 12, 'ascii')
+  assert.ok(frame >= 0)
+  assert.ok([66, 67].includes(vidRes.buffer.readUIntLE(frame + 20, 3)), 'Default frames are spaced at 15 FPS')
+})
+
+test('Full mode zoom fills the sticker frame while preserving 512x512 output', async () => {
+  const input = path.join(workDir, 'sample.png')
+  for (const zoom of [1, 2]) {
+    const output = path.join(workDir, `zoom-${zoom}.webp`)
+    const decoded = path.join(workDir, `zoom-${zoom}.rgba`)
+    await convertToStaticSticker(input, output, { crop: 'none', zoom })
+    await runFfmpeg(['-y', '-i', output, '-frames:v', '1', '-pix_fmt', 'rgba', '-f', 'rawvideo', decoded])
+    const pixels = await fs.readFile(decoded)
+    assert.equal(pixels.length, 512 * 512 * 4)
+    const alpha = pixels[(64 * 512 + 256) * 4 + 3]
+    assert.equal(alpha, zoom === 1 ? 0 : 255, 'Zoom removes the transparent margin on this 2:1 source')
+  }
 })
 

@@ -74,7 +74,7 @@
       </div>
 
       <div class="topbar-right">
-        <div class="pill-info" id="maxDurationBadge">Maks durasi: 10d</div>
+        <div class="pill-info" id="maxDurationBadge">Maks: video 10d · audio gambar 15d</div>
         <div class="wa-status-pill" id="waStatusPill" title="Status koneksi WhatsApp">
           <span class="status-dot connected" id="waStatusDot"></span>
           <span id="waStatusText">WhatsApp Terhubung</span>
@@ -124,13 +124,13 @@
         <!-- Loaded Square Preview Canvas -->
         <div class="preview-workspace hidden" id="previewWorkspace">
           <div class="sticker-frame-wrap">
-            <div class="sticker-frame" id="stickerFrame" title="Geser untuk mengatur posisi crop 1:1">
+            <div class="sticker-frame" id="stickerFrame" title="Scroll untuk zoom, geser untuk mengatur posisi">
               <img id="previewImage" class="preview-media hidden" alt="Preview gambar stiker" draggable="false" />
               <video id="previewVideo" class="preview-media hidden" playsinline preload="auto"></video>
               <div class="crop-grid" id="cropGrid" aria-hidden="true">
                 <span></span><span></span><span></span><span></span>
               </div>
-              <div class="crop-drag-hint" id="cropDragHint">Geser untuk atur crop 1:1</div>
+              <div class="crop-drag-hint" id="cropDragHint">Scroll untuk zoom · Geser untuk crop</div>
               <div class="speaker-preview-badge hidden" id="speakerPreviewBadge" title="Stiker ini akan memiliki ikon suara di WhatsApp">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                   <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
@@ -235,8 +235,8 @@
             <label for="fpsSelect">Frame Rate (FPS)</label>
             <select id="fpsSelect" class="select-input">
               <option value="10">10 FPS (Ringan)</option>
-              <option value="12" selected>12 FPS (Standar)</option>
-              <option value="15">15 FPS (Halus)</option>
+              <option value="12">12 FPS</option>
+              <option value="15" selected>15 FPS (Standar)</option>
             </select>
           </div>
         </div>
